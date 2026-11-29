@@ -83,9 +83,11 @@ class MainActivity : ComponentActivity() {
     var danglingTrack = mutableStateOf<String?>(null)
     var resettingTrack = mutableStateOf<String?>(null)
     var muteEnable = mutableStateOf<Boolean?>(null)
+    var messageText = mutableStateOf<String?>(null)
 
     private var bluetoothGatt: BluetoothGatt? = null
     private val TARGET_DEVICE_NAME = "presents_to_the_moon"
+    private val MAX_MESSAGE_BYTES = 128 // Includes trailing null terminator
 
     private var pollingJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -116,9 +118,10 @@ class MainActivity : ComponentActivity() {
         "COMMAND_TRACK_NUMBER_DANGLING" to UUID.fromString("0000FFF5-0000-1000-8000-00805F9B34FB"),
         "COMMAND_TRACK_NUMBER_RESETTING" to UUID.fromString("0000FFF6-0000-1000-8000-00805F9B34FB"),
         "MUTE" to UUID.fromString("0000FFF7-0000-1000-8000-00805F9B34FB"),
-        "STATE" to UUID.fromString("0000FFF8-0000-1000-8000-00805F9B34FB"),
-        "HEIGHT_CURRENT_MM" to UUID.fromString("0000FFF9-0000-1000-8000-00805F9B34FB"),
-        "T0" to UUID.fromString("0000FFFA-0000-1000-8000-00805F9B34FB")
+        "MESSAGE" to UUID.fromString("0000FFF8-0000-1000-8000-00805F9B34FB"),
+        "STATE" to UUID.fromString("0000FFF9-0000-1000-8000-00805F9B34FB"),
+        "HEIGHT_CURRENT_MM" to UUID.fromString("0000FFFA-0000-1000-8000-00805F9B34FB"),
+        "T0" to UUID.fromString("0000FFFB-0000-1000-8000-00805F9B34FB")
     )
 
     // Unified list controlling the exact order characteristics are read/updated
@@ -136,6 +139,7 @@ class MainActivity : ComponentActivity() {
         "PEAK_DURATION_SECONDS",
         "PEAK_LAUNCH_INTERVAL_SECONDS",
         "MUTE",
+        "MESSAGE",
         "SPEED_MM_PER_SECOND",
         "HEIGHT_MAX_MM",
         "COMMAND_TRACK_NUMBER_DELUGE",
@@ -191,8 +195,10 @@ class MainActivity : ComponentActivity() {
                         danglingTrack = danglingTrack.value,
                         resettingTrack = resettingTrack.value,
                         muteEnable = muteEnable.value,
+                        messageText = messageText.value,
                         onSendCommand = { name -> writeCommand(name) },
-                        onSendValueCommand = { name, value -> writeValueCommand(name, value) }
+                        onSendValueCommand = { name, value -> writeValueCommand(name, value) },
+                        onSaveMessage = { text -> writeMessageCommand(text) }
                     )
                 }
             }
@@ -341,34 +347,38 @@ class MainActivity : ComponentActivity() {
             lastCompletedReadAtMs = nowMs
 
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                val longVal = parseLittleEndianLong(value)
+                if (uuid == CHAR_UUIDS["MESSAGE"]) {
+                    messageText.value = parseNullTerminatedUtf8(value)
+                } else {
+                    val longVal = parseLittleEndianLong(value)
 
-                when (uuid) {
-                    CHAR_UUIDS["EMERGENCY_STOP_ENABLE"] -> emergencyStop.value = longVal.toInt() != 0
-                    CHAR_UUIDS["STATE"] -> {
-                        if (longVal in launcherStates.indices) {
-                            deviceStateName.value = launcherStates[longVal.toInt()]
+                    when (uuid) {
+                        CHAR_UUIDS["EMERGENCY_STOP_ENABLE"] -> emergencyStop.value = longVal.toInt() != 0
+                        CHAR_UUIDS["STATE"] -> {
+                            if (longVal in launcherStates.indices) {
+                                deviceStateName.value = launcherStates[longVal.toInt()]
+                            }
                         }
+                        CHAR_UUIDS["HEIGHT_CURRENT_MM"] -> {
+                            currentHeightMm.value = if (longVal.toInt() == -1) "Unknown" else "$longVal mm"
+                        }
+                        CHAR_UUIDS["T0"] -> t0EpochSec.value = longVal
+                        CHAR_UUIDS["OFF_PEAK"] -> offPeakEnable.value = longVal.toInt() != 0
+                        CHAR_UUIDS["OFF_PEAK_START_SECONDS_SINCE_MIDNIGHT"] -> offPeakStartSec.value = longVal.toInt()
+                        CHAR_UUIDS["OFF_PEAK_DURATION_SECONDS"] -> offPeakDurationSec.value = longVal.toInt()
+                        CHAR_UUIDS["OFF_PEAK_LAUNCH_INTERVAL_SECONDS"] -> offPeakLaunchIntervalSec.value = longVal.toString()
+                        CHAR_UUIDS["PEAK"] -> peakEnable.value = longVal.toInt() != 0
+                        CHAR_UUIDS["PEAK_START_SECONDS_SINCE_MIDNIGHT"] -> peakStartSec.value = longVal.toInt()
+                        CHAR_UUIDS["PEAK_DURATION_SECONDS"] -> peakDurationSec.value = longVal.toInt()
+                        CHAR_UUIDS["PEAK_LAUNCH_INTERVAL_SECONDS"] -> peakLaunchIntervalSec.value = longVal.toString()
+                        CHAR_UUIDS["HEIGHT_MAX_MM"] -> heightMaxMm.value = longVal.toString()
+                        CHAR_UUIDS["SPEED_MM_PER_SECOND"] -> speedMmSec.value = longVal.toString()
+                        CHAR_UUIDS["COMMAND_TRACK_NUMBER_DELUGE"] -> delugeTrack.value = longVal.toString()
+                        CHAR_UUIDS["COMMAND_TRACK_NUMBER_LAUNCHING"] -> launchingTrack.value = longVal.toString()
+                        CHAR_UUIDS["COMMAND_TRACK_NUMBER_DANGLING"] -> danglingTrack.value = longVal.toString()
+                        CHAR_UUIDS["COMMAND_TRACK_NUMBER_RESETTING"] -> resettingTrack.value = longVal.toString()
+                        CHAR_UUIDS["MUTE"] -> muteEnable.value = longVal.toInt() != 0
                     }
-                    CHAR_UUIDS["HEIGHT_CURRENT_MM"] -> {
-                        currentHeightMm.value = if (longVal.toInt() == -1) "Unknown" else "$longVal mm"
-                    }
-                    CHAR_UUIDS["T0"] -> t0EpochSec.value = longVal
-                    CHAR_UUIDS["OFF_PEAK"] -> offPeakEnable.value = longVal.toInt() != 0
-                    CHAR_UUIDS["OFF_PEAK_START_SECONDS_SINCE_MIDNIGHT"] -> offPeakStartSec.value = longVal.toInt()
-                    CHAR_UUIDS["OFF_PEAK_DURATION_SECONDS"] -> offPeakDurationSec.value = longVal.toInt()
-                    CHAR_UUIDS["OFF_PEAK_LAUNCH_INTERVAL_SECONDS"] -> offPeakLaunchIntervalSec.value = longVal.toString()
-                    CHAR_UUIDS["PEAK"] -> peakEnable.value = longVal.toInt() != 0
-                    CHAR_UUIDS["PEAK_START_SECONDS_SINCE_MIDNIGHT"] -> peakStartSec.value = longVal.toInt()
-                    CHAR_UUIDS["PEAK_DURATION_SECONDS"] -> peakDurationSec.value = longVal.toInt()
-                    CHAR_UUIDS["PEAK_LAUNCH_INTERVAL_SECONDS"] -> peakLaunchIntervalSec.value = longVal.toString()
-                    CHAR_UUIDS["HEIGHT_MAX_MM"] -> heightMaxMm.value = longVal.toString()
-                    CHAR_UUIDS["SPEED_MM_PER_SECOND"] -> speedMmSec.value = longVal.toString()
-                    CHAR_UUIDS["COMMAND_TRACK_NUMBER_DELUGE"] -> delugeTrack.value = longVal.toString()
-                    CHAR_UUIDS["COMMAND_TRACK_NUMBER_LAUNCHING"] -> launchingTrack.value = longVal.toString()
-                    CHAR_UUIDS["COMMAND_TRACK_NUMBER_DANGLING"] -> danglingTrack.value = longVal.toString()
-                    CHAR_UUIDS["COMMAND_TRACK_NUMBER_RESETTING"] -> resettingTrack.value = longVal.toString()
-                    CHAR_UUIDS["MUTE"] -> muteEnable.value = longVal.toInt() != 0
                 }
             }
             processNextRead()
@@ -435,6 +445,30 @@ class MainActivity : ComponentActivity() {
         return result
     }
 
+    private fun parseNullTerminatedUtf8(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val nullIndex = bytes.indexOf(0.toByte())
+        val endIndex = if (nullIndex >= 0) nullIndex else bytes.size
+        return String(bytes, 0, endIndex, Charsets.UTF_8)
+    }
+
+    private fun encodeNullTerminatedUtf8(text: String, maxTotalBytes: Int): ByteArray {
+        if (text.isEmpty() || maxTotalBytes <= 1) {
+            return byteArrayOf(0.toByte())
+        }
+        val maxContentBytes = maxTotalBytes - 1
+        var truncated = text
+        var utf8Bytes = truncated.toByteArray(Charsets.UTF_8)
+        while (utf8Bytes.size > maxContentBytes && truncated.isNotEmpty()) {
+            truncated = truncated.dropLast(1)
+            utf8Bytes = truncated.toByteArray(Charsets.UTF_8)
+        }
+        val result = ByteArray(utf8Bytes.size + 1)
+        System.arraycopy(utf8Bytes, 0, result, 0, utf8Bytes.size)
+        result[utf8Bytes.size] = 0.toByte()
+        return result
+    }
+
     private fun interruptAndPrepareForAction() {
         val wasReadingOrQueued = isReading || readQueue.isNotEmpty()
         readQueue.clear()
@@ -494,6 +528,24 @@ class MainActivity : ComponentActivity() {
             ((intValue ushr 24) and 0xFF).toByte()
         )
         characteristic.value = byteArray
+        characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        gatt.writeCharacteristic(characteristic)
+
+        android.os.Handler(mainLooper).postDelayed({
+            queueRead(uuid)
+        }, 500)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun writeMessageCommand(text: String) {
+        val gatt = bluetoothGatt ?: return
+        val service = gatt.getService(SERVICE_UUID) ?: return
+        val uuid = CHAR_UUIDS["MESSAGE"] ?: return
+        val characteristic = service.getCharacteristic(uuid) ?: return
+
+        interruptAndPrepareForAction()
+
+        characteristic.value = encodeNullTerminatedUtf8(text, MAX_MESSAGE_BYTES)
         characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         gatt.writeCharacteristic(characteristic)
 
@@ -702,6 +754,93 @@ fun SwitchParamRow(
             color = Color.Gray,
             modifier = modifier.padding(vertical = 0.dp)
         )
+    }
+}
+
+@Composable
+fun MessageRow(
+    label: String,
+    value: String?,
+    isConnected: Boolean,
+    onSave: (String) -> Unit,
+    confirmAndExecute: (String, String, () -> Unit) -> Unit
+) {
+    var textValue by remember(value) { mutableStateOf(value ?: "") }
+    val focusManager = LocalFocusManager.current
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (isConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+        )
+
+        BasicTextField(
+            value = textValue,
+            onValueChange = { textValue = it },
+            enabled = isConnected && value != null,
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                color = if (isConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+            ),
+            decorationBox = { innerTextField ->
+                Box(contentAlignment = Alignment.CenterStart) {
+                    if (textValue.isEmpty()) {
+                        Text(
+                            text = "None",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.Gray
+                        )
+                    }
+                    innerTextField()
+                }
+            },
+            modifier = Modifier
+                .weight(1f)
+                .background(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.shapes.small)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .onFocusChanged { focusState ->
+                    if (!focusState.isFocused) {
+                        textValue = value ?: ""
+                    }
+                }
+        )
+
+        Button(
+            onClick = {
+                confirmAndExecute("Clear $label", "Are you sure you want to clear the message?") {
+                    focusManager.clearFocus()
+                    textValue = ""
+                    onSave("")
+                }
+            },
+            enabled = isConnected && value != null,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.height(36.dp)
+        ) {
+            Text("Clear", style = MaterialTheme.typography.labelMedium)
+        }
+
+        Button(
+            onClick = {
+                val toSave = textValue
+                confirmAndExecute("Update $label", "Are you sure you want to update $label?") {
+                    focusManager.clearFocus()
+                    onSave(toSave)
+                }
+            },
+            enabled = isConnected && value != null,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            modifier = Modifier.height(36.dp)
+        ) {
+            Text("Save", style = MaterialTheme.typography.labelMedium)
+        }
     }
 }
 
@@ -1030,8 +1169,10 @@ fun MainScreen(
     danglingTrack: String?,
     resettingTrack: String?,
     muteEnable: Boolean?,
+    messageText: String?,
     onSendCommand: (String) -> Unit,
-    onSendValueCommand: (String, Int) -> Unit
+    onSendValueCommand: (String, Int) -> Unit,
+    onSaveMessage: (String) -> Unit
 ) {
     val scrollState = rememberScrollState()
     val focusManager = LocalFocusManager.current
@@ -1097,7 +1238,7 @@ fun MainScreen(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text("Presents to the Moon", style = MaterialTheme.typography.headlineMedium)
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         // Connection & Status Card
         Card(
@@ -1127,7 +1268,7 @@ fun MainScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         // Launch and E-Stop Row
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -1238,8 +1379,6 @@ fun MainScreen(
             Text("Reset to Defaults")
         }
 
-        Spacer(modifier = Modifier.height(4.dp))
-
         ExpandablePeriodSection(
             title = "Peak",
             enableLabel = "Peak Enable",
@@ -1257,7 +1396,7 @@ fun MainScreen(
             confirmAndExecute = ::confirmAndExecute
         )
 
-        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp), thickness = 0.5.dp)
+        HorizontalDivider(modifier = Modifier.padding(vertical = 1.dp), thickness = 0.5.dp)
 
         ExpandablePeriodSection(
             title = "Off-Peak",
@@ -1276,13 +1415,21 @@ fun MainScreen(
             confirmAndExecute = ::confirmAndExecute
         )
 
-        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp), thickness = 0.5.dp)
+        HorizontalDivider(modifier = Modifier.padding(vertical = 1.dp), thickness = 0.5.dp)
 
         SwitchParamRow(
             label = "Mute Enable",
             value = muteEnable,
             isConnected = isConnected,
             onSave = { onSendValueCommand("MUTE", it) },
+            confirmAndExecute = ::confirmAndExecute
+        )
+
+        MessageRow(
+            label = "Message",
+            value = messageText,
+            isConnected = isConnected,
+            onSave = { onSaveMessage(it) },
             confirmAndExecute = ::confirmAndExecute
         )
 
@@ -1328,7 +1475,5 @@ fun MainScreen(
             onSave = { onSendValueCommand("COMMAND_TRACK_NUMBER_RESETTING", it) },
             confirmAndExecute = ::confirmAndExecute
         )
-
-        Spacer(modifier = Modifier.height(24.dp))
     }
 }
