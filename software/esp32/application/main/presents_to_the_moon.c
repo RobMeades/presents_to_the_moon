@@ -74,7 +74,7 @@
 
 // The version of the BLE interface: increment this if there is a
 // breaking change to the BLE characteristic handling.
-#define BLE_INTERFACE_VERSION 0
+#define BLE_INTERFACE_VERSION 1
 
 // Base I2C address of a HT16K33A display driver.
 #define HT16K33A_I2C_BASE_ADDRESS 0x70
@@ -320,7 +320,8 @@
 
 // Defaults for the retained_ram_t structure.
 #define DEFAULTS_RETAINED_RAM {.ground_level_mm = POSITION_UNKNOWN,   \
-                               .emergency_stopped = false}
+                               .emergency_stopped = false,            \
+                               .user_message = {0}}
 
 // The colour for the debug LED if we are emergency stopped.
 #define DEBUG_LED_COLOUR_EMERGENCY_STOPPED FGR_WS2812_LED_COLOUR_WHITE
@@ -341,7 +342,8 @@ typedef enum {
     COMMAND_TYPE_READ_WRITE_UINT32,
     COMMAND_TYPE_READ_WRITE_BOOLEAN,
     COMMAND_TYPE_READ_ONLY_UINT32,
-    COMMAND_TYPE_READ_ONLY_UINT64
+    COMMAND_TYPE_READ_ONLY_UINT64,
+    COMMAND_TYPE_READ_WRITE_CHAR_STRING
 } command_type_t;
 
 // Commands to the launcher.
@@ -371,6 +373,7 @@ typedef enum {
     COMMAND_TRACK_NUMBER_DANGLING,                 // read/write, uint32_t
     COMMAND_TRACK_NUMBER_RESETTING,                // read/write, uint32_t
     COMMAND_MUTE,                                  // read/write, Boolean
+    COMMAND_MESSAGE,                               // read/write, char string
     COMMAND_STATE,                                 // read only, uint32_t
     COMMAND_HEIGHT_CURRENT_MM,                     // read only, uint32_t
     COMMAND_T0,                                    // read only, uint64_t
@@ -473,10 +476,19 @@ typedef struct {
     launcher_t launcher;
 } context_t;
 
+// Command queue value union.
+typedef struct {
+    union {
+        uint64_t integer;  // Populated if the value is an integer
+        void *ptr;         // If length > 0, populated with a pointer to a malloc()ed buffer
+    };
+    size_t length;         // Zero if the value is an integer, otherwise the length of the buffer pointed to by ptr
+} value_t;
+
 // Command queue contents.
 typedef struct {
     command_t command;
-    uint64_t value;
+    value_t value;
     bool read_not_write;
 } command_contents_t;
 
@@ -485,6 +497,7 @@ typedef struct {
 typedef struct {
     int32_t ground_level_mm;
     bool emergency_stopped;
+    char user_message[DISPLAY_MESSAGE_TEXT_LENGTH]; // MUST always be null-terminated
 } retained_ram_t;
 
 // Function prototype for a characteristic callback (which BLE calls).
@@ -492,7 +505,7 @@ typedef int (*characteristic_cb_t) (uint16_t conn_handle, uint16_t attr_handle,
                                     struct ble_gatt_access_ctxt *ctxt, void *arg);
 
 // Function prototype for a command handler (which ultimate does the work).
-typedef void (*command_handler_t) (launcher_t *launcher, uint64_t value, bool read_not_write);
+typedef void (*command_handler_t) (launcher_t *launcher, value_t *value, bool read_not_write);
 
 // Properties of a command we advertise as a BLE characteristic;
 // this is the basis of g_command_data_list[], which is populated way
@@ -651,39 +664,50 @@ static bool display_countdown_cb(char *buffer, size_t buffer_size, void *user_da
     return counting_down;
 }
 
-// Callback to display a longer message about future T0's.
+// Callback to display a longer message about future T0's, or from the user.
 static bool display_information_cb(char *buffer, size_t buffer_size, void *user_data)
 {
     bool info = false;
     context_t *context = (context_t *) user_data;
     launcher_t *launcher = &context->launcher;
+    char *user_message = NULL;
+    retained_ram_t retained_ram = DEFAULTS_RETAINED_RAM;
 
-    time_t t0 = __atomic_load_n(&launcher->t0, __ATOMIC_RELAXED);
-    launcher_state_t state = __atomic_load_n(&launcher->state, __ATOMIC_RELAXED);
-    time_t now;
-    time(&now);
-    if ((t0 != NO_COUNTDOWN) && (state == LAUNCHER_STATE_READY) &&
-        (t0 - now > COUNTDOWN_INFORMATION_THRESHOLD_SECONDS)) {
-        // If T0 is a long way away, put up an explanatory message instead of the countdown,
-        // and only do this in ready state so as not to overwrite a manual launch that
-        // may be running
-        struct tm t0_tm;
-        localtime_r(&t0, &t0_tm);
-        struct tm midnight_tonight_tm;
-        localtime_r(&now, &midnight_tonight_tm);
-        midnight_tonight_tm.tm_hour = 0;
-        midnight_tonight_tm.tm_min  = 0;
-        midnight_tonight_tm.tm_sec  = 0;
-        midnight_tonight_tm.tm_mday += 1;
-        midnight_tonight_tm.tm_isdst = -1;
-        time_t midnight_tonight = mktime(&midnight_tonight_tm);
-        char time_buffer[32];
-        strftime(time_buffer, sizeof(time_buffer), "%H.%M", &t0_tm);
-        snprintf(buffer, buffer_size, "next launch %sat %s",
-                 t0 > midnight_tonight ? "tomorrow " : "", time_buffer);
+    if (FGR_RRAM_GET(retained_ram) == ESP_OK) {
+        user_message = retained_ram.user_message;
+    }
+
+    if (user_message && (strlen(user_message) > 0)) {
+        strlcpy(buffer, user_message, buffer_size);
         info = true;
     } else {
-        *buffer = 0;
+        time_t t0 = __atomic_load_n(&launcher->t0, __ATOMIC_RELAXED);
+        launcher_state_t state = __atomic_load_n(&launcher->state, __ATOMIC_RELAXED);
+        time_t now;
+        time(&now);
+        if ((t0 != NO_COUNTDOWN) && (state == LAUNCHER_STATE_READY) &&
+            (t0 - now > COUNTDOWN_INFORMATION_THRESHOLD_SECONDS)) {
+            // If T0 is a long way away, put up an explanatory message instead of the countdown,
+            // and only do this in ready state so as not to overwrite a manual launch that
+            // may be running
+            struct tm t0_tm;
+            localtime_r(&t0, &t0_tm);
+            struct tm midnight_tonight_tm;
+            localtime_r(&now, &midnight_tonight_tm);
+            midnight_tonight_tm.tm_hour = 0;
+            midnight_tonight_tm.tm_min  = 0;
+            midnight_tonight_tm.tm_sec  = 0;
+            midnight_tonight_tm.tm_mday += 1;
+            midnight_tonight_tm.tm_isdst = -1;
+            time_t midnight_tonight = mktime(&midnight_tonight_tm);
+            char time_buffer[32];
+            strftime(time_buffer, sizeof(time_buffer), "%H.%M", &t0_tm);
+            snprintf(buffer, buffer_size, "next launch %sat %s",
+                    t0 > midnight_tonight ? "tomorrow " : "", time_buffer);
+            info = true;
+        } else {
+            *buffer = 0;
+        }
     }
 
     return info;
@@ -1280,7 +1304,7 @@ static int ble_gap_event_callback(struct ble_gap_event *event, void *arg);
 // Read up to four bytes from an mbuf, returning an
 // int32_t made from them (with no endian changes,
 // so the source must be litte-endian to work correctly).
-static uint32_t mbuf_read(const struct os_mbuf *om)
+static uint32_t mbuf_read_uint32(const struct os_mbuf *om)
 {
     uint32_t value = 0;
 
@@ -2527,7 +2551,7 @@ static void launcher_cb(void *handle, void *arg)
  * -------------------------------------------------------------- */
 
 // Handle the "launch now" command.
-static void handler_launch_now(launcher_t *launcher, uint64_t unused, bool read_not_write)
+static void handler_launch_now(launcher_t *launcher, value_t *unused, bool read_not_write)
 {
     (void) unused;
     (void) read_not_write;
@@ -2538,13 +2562,13 @@ static void handler_launch_now(launcher_t *launcher, uint64_t unused, bool read_
 }
 
 // Handle the "up" command.
-static void handler_up(launcher_t *launcher, uint64_t enable, bool read_not_write)
+static void handler_up(launcher_t *launcher, value_t *enable, bool read_not_write)
 {
     launcher_state_t state = LAUNCHER_STATE_HALT;
 
     (void) read_not_write;
 
-    if (enable) {
+    if (enable->integer) {
         state = LAUNCHER_STATE_MOVE_UP;
     }
     // Queue the command to the launcher
@@ -2552,13 +2576,13 @@ static void handler_up(launcher_t *launcher, uint64_t enable, bool read_not_writ
 }
 
 // Handle the "down" command.
-static void handler_down(launcher_t *launcher, uint64_t enable, bool read_not_write)
+static void handler_down(launcher_t *launcher, value_t *enable, bool read_not_write)
 {
     launcher_state_t state = LAUNCHER_STATE_HALT;
 
     (void) read_not_write;
 
-    if (enable) {
+    if (enable->integer) {
         state = LAUNCHER_STATE_MOVE_DOWN;
     }
     // Queue the command to the launcher
@@ -2567,7 +2591,7 @@ static void handler_down(launcher_t *launcher, uint64_t enable, bool read_not_wr
 }
 
 // Handle the "this is ground level" command.
-static void handler_this_is_ground_level(launcher_t *launcher, uint64_t unused, bool read_not_write)
+static void handler_this_is_ground_level(launcher_t *launcher, value_t *unused, bool read_not_write)
 {
     launcher_motor_t *motor = &launcher->motor;
 
@@ -2597,7 +2621,7 @@ static void handler_this_is_ground_level(launcher_t *launcher, uint64_t unused, 
 }
 
 // Handle the "this is height max" command.
-static void handler_this_is_height_max(launcher_t *launcher, uint64_t unused, bool read_not_write)
+static void handler_this_is_height_max(launcher_t *launcher, value_t *unused, bool read_not_write)
 {
     launcher_motor_t *motor = &launcher->motor;
     nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
@@ -2629,7 +2653,7 @@ static void handler_this_is_height_max(launcher_t *launcher, uint64_t unused, bo
 }
 
 // Handle the "reset to defaults" command.
-static void handler_reset_to_defaults(launcher_t *launcher, uint64_t unused, bool read_not_write)
+static void handler_reset_to_defaults(launcher_t *launcher, value_t *unused, bool read_not_write)
 {
     (void) unused;
     (void) read_not_write;
@@ -2669,23 +2693,23 @@ static void handler_reset_to_defaults(launcher_t *launcher, uint64_t unused, boo
 }
 
 // Handle the "emergency stop enable" command.
-static void handler_emergency_stop_enable(launcher_t *launcher, uint64_t enable, bool read_not_write)
+static void handler_emergency_stop_enable(launcher_t *launcher, value_t *enable, bool read_not_write)
 {
     // Set the state in retained RAM
     retained_ram_t retained_ram = DEFAULTS_RETAINED_RAM;
     bool previous_stopped_state = false;
     if (FGR_RRAM_GET(retained_ram) == ESP_OK) {
         previous_stopped_state = retained_ram.emergency_stopped;
-        retained_ram.emergency_stopped = enable;
+        retained_ram.emergency_stopped = enable->integer;
         // The motor will be off after an emergency stop so
         // the sleigh may sag, ground level is no longer known
-        if (enable) {
+        if (enable->integer) {
             retained_ram.ground_level_mm = POSITION_UNKNOWN;
         }
         FGR_RRAM_SET(retained_ram);
     }
     // Either kick the state machine back into life or halt it
-    if (enable) {
+    if (enable->integer) {
         FGR_RRAM_SET(retained_ram);
         launcher_state_t state = LAUNCHER_STATE_HALT;
         xQueueSend(launcher->queue_state, &state, portMAX_DELAY);
@@ -2698,163 +2722,163 @@ static void handler_emergency_stop_enable(launcher_t *launcher, uint64_t enable,
 }
 
 // Handle the "play track" command.
-static void handler_play_track(launcher_t *launcher, uint64_t track_number, bool read_not_write)
+static void handler_play_track(launcher_t *launcher, value_t *track_number, bool read_not_write)
 {
     (void) launcher;
     (void) read_not_write;
 
     // Play the track
-    audio_play_track((uint32_t) track_number);
+    audio_play_track((uint32_t) track_number->integer);
 }
 
 // Handle the "enable off peak" command.
-static void handler_off_peak_enable(launcher_t *launcher, uint64_t enable, bool read_not_write)
+static void handler_off_peak_enable(launcher_t *launcher, value_t *enable, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_off_peak_enable_set(&launcher->nvs_shadow, enable ? true : false);
+        nvs_off_peak_enable_set(&launcher->nvs_shadow, enable->integer ? true : false);
         // Reset the auto timer so that it gets recalculated
         auto_timer_reset(launcher);
     }
 }
 
 // Handle the "off peak start" command.
-static void handler_off_peak_start_seconds_since_midnight(launcher_t *launcher, uint64_t seconds_since_midnight, bool read_not_write)
+static void handler_off_peak_start_seconds_since_midnight(launcher_t *launcher, value_t *seconds_since_midnight, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_off_peak_start_seconds_since_midnight_set(&launcher->nvs_shadow, (uint32_t) seconds_since_midnight);
+        nvs_off_peak_start_seconds_since_midnight_set(&launcher->nvs_shadow, (uint32_t) seconds_since_midnight->integer);
         // Reset the auto timer so that it gets recalculated
         auto_timer_reset(launcher);
     }
 }
 
 // Handle the "off peak duration" command.
-static void handler_off_peak_duration_seconds(launcher_t *launcher, uint64_t duration, bool read_not_write)
+static void handler_off_peak_duration_seconds(launcher_t *launcher, value_t *duration, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_off_peak_duration_seconds_set(&launcher->nvs_shadow, (uint32_t) duration);
+        nvs_off_peak_duration_seconds_set(&launcher->nvs_shadow, (uint32_t) duration->integer);
         // Reset the auto timer so that it gets recalculated
         auto_timer_reset(launcher);
     }
 }
 
 // Handle the "off peak launch interval" command.
-static void handler_off_peak_launch_interval_seconds(launcher_t *launcher, uint64_t interval, bool read_not_write)
+static void handler_off_peak_launch_interval_seconds(launcher_t *launcher, value_t *interval, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_off_peak_launch_interval_seconds_set(&launcher->nvs_shadow, (uint32_t) interval);
+        nvs_off_peak_launch_interval_seconds_set(&launcher->nvs_shadow, (uint32_t) interval->integer);
         // Reset the auto timer so that it gets recalculated
         auto_timer_reset(launcher);
     }
 }
 
 // Handle the "enable peak" command.
-static void handler_peak_enable(launcher_t *launcher, uint64_t enable, bool read_not_write)
+static void handler_peak_enable(launcher_t *launcher, value_t *enable, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_peak_enable_set(&launcher->nvs_shadow, enable ? true : false);
+        nvs_peak_enable_set(&launcher->nvs_shadow, enable->integer ? true : false);
         // Reset the auto timer so that it gets recalculated
         auto_timer_reset(launcher);
     }
 }
 
 // Handle the "peak start" command.
-static void handler_peak_start_seconds_since_midnight(launcher_t *launcher, uint64_t seconds_since_midnight, bool read_not_write)
+static void handler_peak_start_seconds_since_midnight(launcher_t *launcher, value_t *seconds_since_midnight, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_peak_start_seconds_since_midnight_set(&launcher->nvs_shadow, (uint32_t) seconds_since_midnight);
+        nvs_peak_start_seconds_since_midnight_set(&launcher->nvs_shadow, (uint32_t) seconds_since_midnight->integer);
         // Reset the auto timer so that it gets recalculated
         auto_timer_reset(launcher);
     }
 }
 
 // Handle the "peak duration" command.
-static void handler_peak_duration_seconds(launcher_t *launcher, uint64_t duration, bool read_not_write)
+static void handler_peak_duration_seconds(launcher_t *launcher, value_t *duration, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_peak_duration_seconds_set(&launcher->nvs_shadow, (uint32_t) duration);
+        nvs_peak_duration_seconds_set(&launcher->nvs_shadow, (uint32_t) duration->integer);
         // Reset the auto timer so that it gets recalculated
         auto_timer_reset(launcher);
     }
 }
 
 // Handle the "peak launch interval" command.
-static void handler_peak_launch_interval_seconds(launcher_t *launcher, uint64_t interval, bool read_not_write)
+static void handler_peak_launch_interval_seconds(launcher_t *launcher, value_t *interval, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_peak_launch_interval_seconds_set(&launcher->nvs_shadow, (uint32_t) interval);
+        nvs_peak_launch_interval_seconds_set(&launcher->nvs_shadow, (uint32_t) interval->integer);
         // Reset the auto timer so that it gets recalculated
         auto_timer_reset(launcher);
     }
 }
 
 // Handle the "height max" command.
-static void handler_height_max_mm(launcher_t *launcher, uint64_t height, bool read_not_write)
+static void handler_height_max_mm(launcher_t *launcher, value_t *height, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_height_max_mm_set(&launcher->nvs_shadow, (uint32_t) height);
+        nvs_height_max_mm_set(&launcher->nvs_shadow, (uint32_t) height->integer);
     }
 }
 
 // Handle the "speed" command.
-static void handler_speed_mm_per_second(launcher_t *launcher, uint64_t speed, bool read_not_write)
+static void handler_speed_mm_per_second(launcher_t *launcher, value_t *speed, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_speed_mm_per_second_set(&launcher->nvs_shadow, (uint32_t) speed);
+        nvs_speed_mm_per_second_set(&launcher->nvs_shadow, (uint32_t) speed->integer);
     }
 }
 
 // Handle the "track number deluge" command.
-static void handler_track_number_deluge(launcher_t *launcher, uint64_t track_number, bool read_not_write)
+static void handler_track_number_deluge(launcher_t *launcher, value_t *track_number, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_track_number_deluge_set(&launcher->nvs_shadow, (uint32_t) track_number);
+        nvs_track_number_deluge_set(&launcher->nvs_shadow, (uint32_t) track_number->integer);
     }
 }
 
 // Handle the "track number launching" command.
-static void handler_track_number_launching(launcher_t *launcher, uint64_t track_number, bool read_not_write)
+static void handler_track_number_launching(launcher_t *launcher, value_t *track_number, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_track_number_launching_set(&launcher->nvs_shadow, (uint32_t) track_number);
+        nvs_track_number_launching_set(&launcher->nvs_shadow, (uint32_t) track_number->integer);
     }
 }
 
 // Handle the "track number dangling" command.
-static void handler_track_number_dangling(launcher_t *launcher, uint64_t track_number, bool read_not_write)
+static void handler_track_number_dangling(launcher_t *launcher, value_t *track_number, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_track_number_dangling_set(&launcher->nvs_shadow, (uint32_t) track_number);
+        nvs_track_number_dangling_set(&launcher->nvs_shadow, (uint32_t) track_number->integer);
     }
 }
 
 // Handle the "track number resetting" command.
-static void handler_track_number_resetting(launcher_t *launcher, uint64_t track_number, bool read_not_write)
+static void handler_track_number_resetting(launcher_t *launcher, value_t *track_number, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_track_number_resetting_set(&launcher->nvs_shadow, (uint32_t) track_number);
+        nvs_track_number_resetting_set(&launcher->nvs_shadow, (uint32_t) track_number->integer);
     }
 }
 
 // Handle the "mute" command.
-static void handler_mute(launcher_t *launcher, uint64_t enable, bool read_not_write)
+static void handler_mute(launcher_t *launcher, value_t *enable, bool read_not_write)
 {
     if (!read_not_write) {
         // Write the new setting to NVS
-        nvs_mute_set(&launcher->nvs_shadow, enable ? true : false);
+        nvs_mute_set(&launcher->nvs_shadow, enable->integer ? true : false);
     }
 }
 
@@ -2863,7 +2887,7 @@ static void handler_mute(launcher_t *launcher, uint64_t enable, bool read_not_wr
  * -------------------------------------------------------------- */
 
 // ##################################################################
-// The characteristic callbacks here are for BLE_INTERFACE_VERSION 0.
+// The characteristic callbacks here are for BLE_INTERFACE_VERSION 1.
 // Should any breaking changes be made, please incrememnt the version
 // number and make any accompanyying changes in the Android
 // application.
@@ -2906,11 +2930,17 @@ static int queue_command(uint16_t conn_handle, uint16_t attr_handle,
         break;
         case BLE_GATT_ACCESS_OP_READ_CHR:
         {
-            // Queue the command, purely for information
+            // Send the value
+            if (command_contents->value.length == 0) {
+                os_mbuf_append(ctxt->om, &command_contents->value.integer, sizeof(command_contents->value.integer));
+            } else {
+                os_mbuf_append(ctxt->om, command_contents->value.ptr, command_contents->value.length);
+            }
+
+            // Queue the command (MUST always do this as, if "value" is a pointer to
+            // a buffer, it is the command handler that free's the buffer)
             xQueueSend(context->command_queue, command_contents, portMAX_DELAY);
 
-            // Send the value
-            os_mbuf_append(ctxt->om, &command_contents->value, sizeof(command_contents->value));
             return_code = 0;
         }
         break;
@@ -2961,7 +2991,7 @@ static int characteristic_up_cb(uint16_t conn_handle, uint16_t attr_handle,
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         command_contents_t command_contents = {.command = COMMAND_UP};
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
         return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
     }
 
@@ -2982,7 +3012,7 @@ static int characteristic_down_cb(uint16_t conn_handle, uint16_t attr_handle,
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         command_contents_t command_contents = {.command = COMMAND_DOWN};
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
         return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
     }
 
@@ -3072,10 +3102,10 @@ static int characteristic_emergency_stop_enable_cb(uint16_t conn_handle, uint16_
         // Read the current setting from retained RAM
         retained_ram_t retained_ram = DEFAULTS_RETAINED_RAM;
         FGR_RRAM_GET(retained_ram);
-        command_contents.value = retained_ram.emergency_stopped ? 1 : 0;
+        command_contents.value.integer = retained_ram.emergency_stopped ? 1 : 0;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
 
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
@@ -3097,7 +3127,7 @@ static int characteristic_play_track_cb(uint16_t conn_handle, uint16_t attr_hand
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         command_contents_t command_contents = {.command = COMMAND_PLAY_TRACK};
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
         return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
     }
 
@@ -3121,10 +3151,10 @@ static int characteristic_off_peak_enable_cb(uint16_t conn_handle, uint16_t attr
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->off_peak_enabled ? 1 : 0;
+        command_contents.value.integer = nvs_shadow->off_peak_enabled ? 1 : 0;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
 
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
@@ -3149,10 +3179,10 @@ static int characteristic_off_peak_start_seconds_since_midnight_cb(uint16_t conn
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->off_peak_start_seconds_since_midnight;
+        command_contents.value.integer = nvs_shadow->off_peak_start_seconds_since_midnight;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3176,10 +3206,10 @@ static int characteristic_off_peak_duration_seconds_cb(uint16_t conn_handle, uin
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->off_peak_duration_seconds;
+        command_contents.value.integer = nvs_shadow->off_peak_duration_seconds;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3203,10 +3233,10 @@ static int characteristic_off_peak_launch_interval_seconds_cb(uint16_t conn_hand
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->off_peak_launch_interval_seconds;
+        command_contents.value.integer = nvs_shadow->off_peak_launch_interval_seconds;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3230,10 +3260,10 @@ static int characteristic_peak_enable_cb(uint16_t conn_handle, uint16_t attr_han
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->peak_enabled ? 1 : 0;
+        command_contents.value.integer = nvs_shadow->peak_enabled ? 1 : 0;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
 
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
@@ -3258,10 +3288,10 @@ static int characteristic_peak_start_seconds_since_midnight_cb(uint16_t conn_han
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->peak_start_seconds_since_midnight;
+        command_contents.value.integer = nvs_shadow->peak_start_seconds_since_midnight;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3285,10 +3315,10 @@ static int characteristic_peak_duration_seconds_cb(uint16_t conn_handle, uint16_
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->peak_duration_seconds;
+        command_contents.value.integer = nvs_shadow->peak_duration_seconds;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3312,10 +3342,10 @@ static int characteristic_peak_launch_interval_seconds_cb(uint16_t conn_handle, 
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->peak_launch_interval_seconds;
+        command_contents.value.integer = nvs_shadow->peak_launch_interval_seconds;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3339,10 +3369,10 @@ static int characteristic_height_max_mm_cb(uint16_t conn_handle, uint16_t attr_h
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->height_max_mm;
+        command_contents.value.integer = nvs_shadow->height_max_mm;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3366,15 +3396,15 @@ static int characteristic_speed_mm_per_second_cb(uint16_t conn_handle, uint16_t 
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->speed_mm_per_second;
+        command_contents.value.integer = nvs_shadow->speed_mm_per_second;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
-        if (command_contents.value < SPEED_MIN_MM_PER_SECOND) {
-            command_contents.value = SPEED_MIN_MM_PER_SECOND;
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
+        if (command_contents.value.integer < SPEED_MIN_MM_PER_SECOND) {
+            command_contents.value.integer = SPEED_MIN_MM_PER_SECOND;
         }
-        if (command_contents.value > SPEED_MAX_MM_PER_SECOND) {
-            command_contents.value = SPEED_MAX_MM_PER_SECOND;
+        if (command_contents.value.integer > SPEED_MAX_MM_PER_SECOND) {
+            command_contents.value.integer = SPEED_MAX_MM_PER_SECOND;
         }
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
@@ -3399,10 +3429,10 @@ static int characteristic_track_number_deluge_cb(uint16_t conn_handle, uint16_t 
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->track_number_deluge;
+        command_contents.value.integer = nvs_shadow->track_number_deluge;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3426,10 +3456,10 @@ static int characteristic_track_number_launching_cb(uint16_t conn_handle, uint16
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->track_number_launching;
+        command_contents.value.integer = nvs_shadow->track_number_launching;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3453,10 +3483,10 @@ static int characteristic_track_number_dangling_cb(uint16_t conn_handle, uint16_
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->track_number_dangling;
+        command_contents.value.integer = nvs_shadow->track_number_dangling;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3480,10 +3510,10 @@ static int characteristic_track_number_resetting_cb(uint16_t conn_handle, uint16
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->track_number_resetting;
+        command_contents.value.integer = nvs_shadow->track_number_resetting;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
@@ -3507,14 +3537,62 @@ static int characteristic_mute_cb(uint16_t conn_handle, uint16_t attr_handle,
         // Read the current setting from the shadow
         launcher_t *launcher = &context->launcher;
         nvs_shadow_t *nvs_shadow = &launcher->nvs_shadow;
-        command_contents.value = nvs_shadow->mute ? 1 : 0;
+        command_contents.value.integer = nvs_shadow->mute ? 1 : 0;
     } else {
         // Read the value sent with the BLE command
-        command_contents.value = mbuf_read(ctxt->om);
+        command_contents.value.integer = mbuf_read_uint32(ctxt->om);
     }
     return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
 
     CONTEXT_UNLOCK(context->lock, "characteristic_mute_cb");
+
+    return return_code;
+}
+
+// "Message" characteristic callback.
+static int characteristic_message_cb(uint16_t conn_handle, uint16_t attr_handle,
+                                     struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    int return_code = BLE_ATT_ERR_UNLIKELY;
+    context_t *context = (context_t *) arg;
+    retained_ram_t retained_ram = DEFAULTS_RETAINED_RAM;
+
+    if (FGR_RRAM_GET(retained_ram) == ESP_OK) {
+
+        CONTEXT_LOCK(context->lock, "characteristic_message_cb");
+
+        command_contents_t command_contents = {.command = COMMAND_MESSAGE,
+                                               .read_not_write = (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR)};
+        // Malloc a buffer (which will will be free'd by the command handler)
+        value_t value = {0};
+        value.ptr = malloc(sizeof(retained_ram.user_message));
+        if (value.ptr) {
+            memset(value.ptr, 0, sizeof(retained_ram.user_message));
+            if (command_contents.read_not_write) {
+                // Copy the user message from retained RAM into the buffer
+                value.length = strlcpy((char *) value.ptr, retained_ram.user_message, sizeof(retained_ram.user_message));
+                // Include the terminator in the buffer
+                value.length++;
+            } else {
+                // Read the buffer sent with the BLE command via the command buffer
+                // (for debug purposes) and write it into retained RAM
+                value.length = os_mbuf_len(ctxt->om);
+                // Make sure there is room for the null terminator
+                if (value.length >= sizeof(retained_ram.user_message)) {
+                    value.length = sizeof(retained_ram.user_message) - 1;
+                }
+                os_mbuf_copydata(ctxt->om, 0, value.length, value.ptr);
+                memcpy(retained_ram.user_message, value.ptr, value.length);
+                FGR_RRAM_SET(retained_ram);
+            }
+            command_contents.value = value;
+            return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
+        } else {
+            ESP_LOGE(TAG, "could not allocate %d byte(s) for command buffer value!", sizeof(retained_ram.user_message));
+        }
+
+        CONTEXT_UNLOCK(context->lock, "characteristic_message_cb");
+    }
 
     return return_code;
 }
@@ -3531,7 +3609,7 @@ static int characteristic_state_cb(uint16_t conn_handle, uint16_t attr_handle,
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         launcher_t *launcher = &context->launcher;
         command_contents_t command_contents = {.command = COMMAND_STATE,
-                                               .value = launcher->state};
+                                               .value.integer = launcher->state};
         return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
     }
 
@@ -3553,7 +3631,7 @@ static int characteristic_height_current_mm_cb(uint16_t conn_handle, uint16_t at
 
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         command_contents_t command_contents = {.command = COMMAND_HEIGHT_CURRENT_MM,
-                                               .value = (uint64_t) -1};
+                                               .value.integer = (uint64_t) -1};
         // Read the current position from the TMC5160
         int32_t microsteps;
         int32_t err = tmc5160_get_position(motor->handle, &microsteps);
@@ -3564,7 +3642,7 @@ static int characteristic_height_current_mm_cb(uint16_t conn_handle, uint16_t at
             if ((FGR_RRAM_GET(retained_ram) == ESP_OK) &&
                 (retained_ram.ground_level_mm!= POSITION_UNKNOWN)) {
                 // Populate the current height if we know where the ground is
-                command_contents.value = height_mm - retained_ram.ground_level_mm;
+                command_contents.value.integer = height_mm - retained_ram.ground_level_mm;
             }
             return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
         }
@@ -3587,7 +3665,7 @@ static int characteristic_t0_cb(uint16_t conn_handle, uint16_t attr_handle,
 
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         command_contents_t command_contents = {.command = COMMAND_T0,
-                                               .value = (uint64_t) launcher->t0};
+                                               .value.integer = (uint64_t) launcher->t0};
         return_code = queue_command(conn_handle, attr_handle, ctxt, context, &command_contents);
     }
 
@@ -3601,7 +3679,7 @@ static int characteristic_t0_cb(uint16_t conn_handle, uint16_t attr_handle,
  * -------------------------------------------------------------- */
 
 // ##################################################################
-// The characteristics here are for BLE_INTERFACE_VERSION 0.
+// The characteristics here are for BLE_INTERFACE_VERSION 1.
 // Should any breaking changes be made, please incrememnt the version
 // number and make any accompanyying changes in the Android
 // application.
@@ -3770,22 +3848,29 @@ static const command_data_t g_command_data_list[] = {{.type = COMMAND_TYPE_WRITE
                                                       .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_READ,
                                                       .handler = handler_mute
                                                      },
-                                                     {.type = COMMAND_TYPE_READ_ONLY_UINT32,
+                                                     {.type = COMMAND_TYPE_READ_WRITE_CHAR_STRING,
                                                       .uuid = 0xFFF8,
+                                                      .name = "MESSAGE",
+                                                      .characteristic_cb = characteristic_message_cb,
+                                                      .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_READ
+                                                      // No handler for this one
+                                                     },
+                                                     {.type = COMMAND_TYPE_READ_ONLY_UINT32,
+                                                      .uuid = 0xFFF9,
                                                       .name = "STATE",
                                                       .characteristic_cb = characteristic_state_cb,
                                                       .flags = BLE_GATT_CHR_F_READ
                                                       // No handler for this one
                                                      },
                                                      {.type = COMMAND_TYPE_READ_ONLY_UINT32,
-                                                      .uuid = 0xFFF9,
+                                                      .uuid = 0xFFFA,
                                                       .name = "HEIGHT_CURRENT_MM",
                                                       .characteristic_cb = characteristic_height_current_mm_cb,
                                                       .flags = BLE_GATT_CHR_F_READ
                                                       // No handler for this one
                                                      },
                                                      {.type = COMMAND_TYPE_READ_ONLY_UINT64,
-                                                      .uuid = 0xFFFA,
+                                                      .uuid = 0xFFFB,
                                                       .name = "T0",
                                                       .characteristic_cb = characteristic_t0_cb,
                                                       .flags = BLE_GATT_CHR_F_READ
@@ -3969,6 +4054,13 @@ static const struct ble_gatt_svc_def g_ble_presents_to_the_moon_svcs[] = {
                 .flags = g_command_data_list[COMMAND_MUTE].flags
             },
             {
+                // "Message" characteristic
+                .uuid = BLE_UUID16_DECLARE(g_command_data_list[COMMAND_MESSAGE].uuid),
+                .access_cb = g_command_data_list[COMMAND_MESSAGE].characteristic_cb,
+                .arg = &g_context,
+                .flags = g_command_data_list[COMMAND_MESSAGE].flags
+            },
+            {
                 // "State" characteristic
                 .uuid = BLE_UUID16_DECLARE(g_command_data_list[COMMAND_STATE].uuid),
                 .access_cb = g_command_data_list[COMMAND_STATE].characteristic_cb,
@@ -4017,7 +4109,7 @@ static void command_cb(void *handle, void *arg)
             uint16_t uuid = g_command_data_list[command].uuid;
             command_type_t type = g_command_data_list[command].type;
             command_handler_t handler = g_command_data_list[command].handler;
-            uint64_t value = command_contents.value;
+            value_t value = command_contents.value;
 
             // Print some debug
             switch (type) {
@@ -4025,31 +4117,38 @@ static void command_cb(void *handle, void *arg)
                     ESP_LOGI(TAG, "command %s (0x%04x).", name, uuid);
                 break;
                 case COMMAND_TYPE_WRITE_ONLY_UINT32:
-                    ESP_LOGI(TAG, "command %s (0x%04x), write: %lld.", name, uuid, value);
+                    ESP_LOGI(TAG, "command %s (0x%04x), write: %lld.", name, uuid, value.integer);
                 break;
                 case COMMAND_TYPE_WRITE_ONLY_BOOLEAN:
                     ESP_LOGI(TAG, "command %s (0x%04x), write: %s.",
-                                name, uuid, value ? "enable" : "disable");
+                                name, uuid, value.integer ? "enable" : "disable");
                 break;
                 case COMMAND_TYPE_READ_WRITE_BOOLEAN:
                     if (command_contents.read_not_write) {
                         ESP_LOGI(TAG, "command %s (0x%04x), read: %s.",
-                                 name, uuid, value ? "enabled" : "disabled");
+                                 name, uuid, value.integer ? "enabled" : "disabled");
                     } else {
                         ESP_LOGI(TAG, "command %s (0x%04x), write: %s.",
-                                 name, uuid, value ? "enable" : "disable");
+                                 name, uuid, value.integer ? "enable" : "disable");
                     }
                 break;
                 case COMMAND_TYPE_READ_WRITE_UINT32:
                     if (command_contents.read_not_write) {
-                        ESP_LOGI(TAG, "command %s (0x%04x), read: %lld.", name, uuid, value);
+                        ESP_LOGI(TAG, "command %s (0x%04x), read: %lld.", name, uuid, value.integer);
                     } else {
-                        ESP_LOGI(TAG, "command %s (0x%04x), write: %lld.", name, uuid, value);
+                        ESP_LOGI(TAG, "command %s (0x%04x), write: %lld.", name, uuid, value.integer);
                     }
                 break;
                 case COMMAND_TYPE_READ_ONLY_UINT32:
                 case COMMAND_TYPE_READ_ONLY_UINT64:
-                    ESP_LOGI(TAG, "command %s (0x%04x), read: %lld.", name, uuid, value);
+                    ESP_LOGI(TAG, "command %s (0x%04x), read: %lld.", name, uuid, value.integer);
+                break;
+                case COMMAND_TYPE_READ_WRITE_CHAR_STRING:
+                    if (command_contents.value.ptr) {
+                        ESP_LOGI(TAG, "command %s (0x%04x), read: \"%.*s\".", name, uuid,
+                                 command_contents.value.length, command_contents.value.ptr);
+                        free(command_contents.value.ptr);
+                    }
                 break;
                 default:
                     ESP_LOGE(TAG, "unknown command type (%d)!", type);
@@ -4058,7 +4157,7 @@ static void command_cb(void *handle, void *arg)
 
             // Call the command handler
             if (handler) {
-                handler(&context->launcher, value, command_contents.read_not_write);
+                handler(&context->launcher, &value, command_contents.read_not_write);
             }
 
         } else {
@@ -4227,6 +4326,7 @@ static int32_t init(context_t *context)
             // Retained RAM unavailable: ground is unknown.
             retained_ram.ground_level_mm = POSITION_UNKNOWN;
             retained_ram.emergency_stopped = false;
+            memset(retained_ram.user_message, 0, sizeof(retained_ram.user_message));
             FGR_RRAM_SET(retained_ram);
         }
 
