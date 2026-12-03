@@ -144,7 +144,7 @@
 // Normal acceleration, for use with tmc5160_set_acceleration().
 #define TMC5160_ACCELERATION_NORMAL 1000
 
-// Abrupt acceleration, for use with tmc5160_set_acceleration.
+// Abrupt acceleration, for use with tmc5160_set_acceleration().
 #define TMC5160_ACCELERATION_ABRUPT 5000
 
 // Normal deceleration, for use with tmc5160_set_deceleration().
@@ -233,7 +233,7 @@
 #define DEFAULT_OFF_PEAK_LAUNCH_INTERVAL_SECONDS (15 * 60)
 
 // Default value for peak-time enable.
-#define DEFAULT_PEAK_ENABLE true
+#define DEFAULT_PEAK_ENABLE false
 
 // Default value for the start of peak time in seconds since midnight.
 #define DEFAULT_PEAK_START_SECONDS_SINCE_MIDNIGHT (15 * 60 * 60)
@@ -279,7 +279,7 @@
 #endif
 
 // The height of fall needed to trigger the sleigh's motion sensor.
-#define IGNITION_JIGGLE_HEIGHT_MM 200
+#define IGNITION_JIGGLE_HEIGHT_MM 40
 
 // The number of falls to trigger the sleigh's motion sensor reliably.
 #define IGNITION_JIGGLE_CYCLES 1
@@ -296,11 +296,14 @@
 // Pause for the poor crew to recover.
 #define IGNITION_SETTLE_TIME_MS 0
 
+// Acceleration during launch for use with tmc5160_set_acceleration().
+#define LAUNCH_ACCELERATION 100
+
 // How long to dangle after launch.
-#define DANGLE_TIME_SECONDS 12
+#define DANGLE_TIME_SECONDS 15
 
 // Percentage speed reduction when resetting.
-#define RESETTING_SPEED_MODIFIER_PERCENT 75
+#define RESETTING_SPEED_MODIFIER_PERCENT 200
 
 // Percentage speed reduction when just moving up or down.
 #define MOVE_UP_DOWN_SPEED_MODIFIER_PERCENT 100
@@ -586,7 +589,7 @@ _Static_assert (FGR_UTIL_ARRAY_LENGTH(g_launcher_state_colour) == LAUNCHER_STATE
 
 // The durations of the known audio tracks, in order of track number
 // noting that 0 is unused
-static const uint32_t g_track_duration_ms[] = {0, 7160, 17240, 8340,
+static const uint32_t g_track_duration_ms[] = {0, 10000, 17240, 12000,
                                                14000, 10000, 1000, 1000,
                                                1000, 1000};
 
@@ -2180,8 +2183,8 @@ static launcher_state_t advance_state_running_ignition(launcher_t *launcher,
                                     nvs_shadow->speed_mm_per_second,
                                     ground_level_mm,
                                     TMC5160_LIFT_CURRENT_MA,
-                                    TMC5160_ACCELERATION_ABRUPT,
-                                    TMC5160_DECELERATION_ABRUPT);
+                                    LAUNCH_ACCELERATION,
+                                    TMC5160_DECELERATION_NORMAL);
                 next_state = LAUNCHER_STATE_RUNNING_LAUNCHING;
             }
         }
@@ -2238,7 +2241,7 @@ static launcher_state_t advance_state_running_dangling(launcher_t *launcher,
         motor_set_height_mm(&launcher->motor, launcher->height_target_mm,
                             nvs_shadow->speed_mm_per_second * RESETTING_SPEED_MODIFIER_PERCENT / 100,
                             ground_level_mm, TMC5160_HANGING_RETURNING_CURRENT_MA,
-                            TMC5160_ACCELERATION_NORMAL, RESETTING_DECELERATION);
+                            TMC5160_ACCELERATION_ABRUPT, RESETTING_DECELERATION);
         next_state = LAUNCHER_STATE_RUNNING_RESETTING;
     }
 
